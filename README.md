@@ -23,10 +23,28 @@ _./nmap-fast-scan.sh --cve example.com_
 
 _./nmap-fast-scan.sh --list hosts.txt_
 
-3. Basic fast scan of several hosts without list:
+4. Basic fast scan of several hosts without list:
 
 _./nmap-fast-scan.sh 192.168.1.1 192.168.1.2 192.168.1.3_
 
+5. Usage with UDP scan:
+
+    ```bash
+    sudo ./nmap-fast-scan.sh --udp 127.0.0.1
+    ```
+
+6. Usage with fast port discovery only (performs only the first
+   stage of scanning without detailed service scanning):
+
+    ```bash
+    ./nmap-fast-scan.sh --ports-only 127.0.0.1
+    ```
+
+7. Usage with UDP port discovery only:
+
+    ```bash
+    sudo ./nmap-fast-scan.sh --udp --ports-only 127.0.0.1
+    ```
 
 Every scans saves in /tmp/nmap_scans/ with unique name.
 
