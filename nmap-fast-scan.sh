@@ -1,142 +1,80 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Local diagnostic edition of nmap-fast-scanner.
+set -euo pipefail
+export LC_ALL=C
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+udp_scan=false
+ports_only=false
+host=127.0.0.1
+host_set=false
 
-# Root check
-check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        echo -e "${YELLOW}[!] Warning: Some scan features require root privileges${NC}"
-        sleep 2
-    fi
+usage() {
+    cat <<'HELP'
+Usage: nmap-fast-scan.sh [--ports-only] [--udp] [127.0.0.1]
+
+  --ports-only   Print confirmed open ports only; skip service detection.
+  --udp          Check a fixed set of common local UDP ports;
+                 implies --ports-only and requires root privileges.
+  -h, --help     Show this help.
+
+This edition checks the IPv4 loopback interface only.
+HELP
 }
 
-# Progress bar animation
-progress() {
-    local width=40
-    local percent=$(( $1 * width / 100 ))
-    printf -v arrows "%${percent}s"
-    printf -v dots "%$((width - percent))s"
-    echo -ne "[${arrows// /▶}${dots// /─}] $1%% \r"
-}
+fail() { printf '[!] %s\n' "$*" >&2; exit 1; }
 
-# Initialize variables
-ping_check=false
-cve_scan=false
-list_file=""
-targets=()
-output_dir="/tmp/nmap_scans"
-nmap_flags=""
-script_flags=""
-
-# Parse arguments
-while [[ $# -gt 0 ]]; do
+while (($#)); do
     case "$1" in
-        --ping)
-            ping_check=true
-            shift
-            ;;
-        --cve)
-            cve_scan=true
-            script_flags+=" --script=vuln"
-            shift
-            ;;
-        --list)
-            if [ -n "$2" ]; then
-                list_file="$2"
-                shift 2
-            else
-                echo -e "${RED}[-] Error: --list requires a file argument${NC}"
-                exit 1
-            fi
-            ;;
+        --ports-only) ports_only=true ;;
+        --udp) udp_scan=true; ports_only=true ;;
+        -h|--help) usage; exit 0 ;;
+        -*) fail "Unknown option: $1" ;;
         *)
-            targets+=("$1")
-            shift
+            [[ "$host_set" == false ]] || fail 'Only one local host is supported'
+            [[ "$1" == 127.0.0.1 ]] || fail 'Only 127.0.0.1 is supported'
+            host="$1"
+            host_set=true
             ;;
     esac
+    shift
 done
 
-# Check root privileges
-check_root
+command -v nmap >/dev/null 2>&1 || fail 'nmap is not installed'
 
-# Create output directory
-mkdir -p "$output_dir" || exit 1
-
-# Main scan function
-scan_host() {
-    local host=$1
-    local total_steps=3
-    local current_step=0
-    local fname="${output_dir}/$(uuidgen -r).xml"
-    
-    echo -e "\n${BLUE}=== Starting scan: ${host} ===${NC}"
-    
-    # Initial progress
-    progress 0
-    
-    # Ping check logic
-    local host_flags=""
-    local initial_scan_ping_flag=""
-    if $ping_check; then
-        current_step=$((current_step + 1))
-        progress $((current_step * 100 / total_steps))
-        if ! ping -c 1 -W 1 "$host" &> /dev/null; then
-            echo -e "\n${YELLOW}[!] Host not responding, using -Pn${NC}"
-            host_flags="-Pn"
-            initial_scan_ping_flag="-Pn"
-        fi
-    else
-        host_flags="-Pn"
-        initial_scan_ping_flag="-Pn"
-    fi
-
-    # Port scanning
-    current_step=$((current_step + 1))
-    progress $((current_step * 100 / total_steps))
-    local ports
-    ports=$(nmap -p- --min-rate=500 $initial_scan_ping_flag "$host" | grep '^[0-9]' | cut -d '/' -f1 | tr '\n' ',' | sed 's/,$//')
-    
-    if [ -z "$ports" ]; then
-        echo -e "\n${YELLOW}[!] No open ports found${NC}"
-        return
-    fi
-
-    # Detailed scan
-    current_step=$((current_step + 1))
-    progress $((current_step * 100 / total_steps))
-    echo -e "\n${GREEN}[*] Starting detailed scan...${NC}"
-    nmap -p"$ports" -A $host_flags $script_flags --webxml -oX "$fname" "$host"
-    
-    echo -e "\n${GREEN}[+] Results saved: ${fname}${NC}"
-    progress 100
-    echo
-}
-
-# Execution logic
-if [ -n "$list_file" ]; then
-    if [ ! -f "$list_file" ]; then
-        echo -e "${RED}[-] Error: File not found: ${list_file}${NC}"
-        exit 1
-    fi
-    hosts_count=$(wc -l < "$list_file")
-    current_host=0
-    while IFS= read -r host || [ -n "$host" ]; do
-        current_host=$((current_host + 1))
-        echo -e "${BLUE}\n[Progress] Host ${current_host}/${hosts_count}${NC}"
-        scan_host "$host"
-    done < "$list_file"
-elif [ ${#targets[@]} -gt 0 ]; then
-    for host in "${targets[@]}"; do
-        scan_host "$host"
-    done
+if $udp_scan; then
+    (( EUID == 0 )) || fail 'UDP scanning requires root privileges'
+    protocol=udp
+    scan_args=(-sU -p 53,67,68,123,161,500,1900,5353)
 else
-    echo -e "${RED}[-] Usage: $0 [--ping] [--cve] [--list <file>] <target1> [target2...]${NC}"
-    exit 1
+    protocol=tcp
+    scan_args=(-sT --top-ports 100)
 fi
 
-echo -e "\n${GREEN}[+] All scans completed!${NC}"
+printf '[*] Local %s port discovery: %s\n' "$protocol" "$host" >&2
+if ! report=$(nmap -n "${scan_args[@]}" "$host"); then
+    fail 'Initial Nmap scan failed'
+fi
+
+# Parse only exact open states; open|filtered is not confirmed open.
+ports=$(awk -v proto="$protocol" '
+    $1 ~ ("^[0-9]+/" proto "$") && $2 == "open" {
+        split($1, a, "/"); print a[1]
+    }
+' <<< "$report")
+
+if [[ -z "$ports" ]]; then
+    printf '[*] No confirmed open %s ports found\n' "$protocol" >&2
+    exit 0
+fi
+
+if $ports_only; then
+    while IFS= read -r port; do
+        printf '%s %s/%s\n' "$host" "$port" "$protocol"
+    done <<< "$ports"
+    exit 0
+fi
+
+# Stage 2: ordinary service identification on local TCP ports only.
+port_csv=$(paste -sd, <<< "$ports")
+printf '[*] Local TCP service identification\n' >&2
+nmap -n -sT -sV -p "$port_csv" "$host"
